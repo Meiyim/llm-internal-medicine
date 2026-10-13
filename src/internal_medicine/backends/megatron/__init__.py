@@ -10,6 +10,7 @@ from .moe_monitor import MoESpecialistMonitor, setup_moe_monitor
 from .optim_update_monitor import OptimUpdateMonitor, setup_optim_update_monitor
 from .ple_monitor import PLEHealthMonitor, setup_ple_monitor
 from .qk_monitor import QKStatsMonitor, setup_qk_monitor
+from .weight_orth_monitor import WeightOrthogonalityMonitor, setup_weight_orth_monitor
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +20,7 @@ _MONITOR_MAP = {
     "ple_health": setup_ple_monitor,
     "massive_act": setup_massive_activation_monitor,
     "mhc_health": setup_mhc_monitor,
+    "weight_orth": setup_weight_orth_monitor,
 }
 
 _ALWAYS_ON_MONITORS = {"optim": setup_optim_update_monitor}
@@ -72,4 +74,6 @@ __all__ = [
     "setup_mhc_monitor",
     "OptimUpdateMonitor",
     "setup_optim_update_monitor",
+    "WeightOrthogonalityMonitor",
+    "setup_weight_orth_monitor",
 ]

@@ -14,8 +14,9 @@
 - **Attn Update** — QK 乘积增量 `Δ₂ = ΔW_q W_kᵗ + W_q ΔW_kᵗ` / `Δ₃ = ΔW_q ΔW_kᵗ` 的谱监控 (每项 3 指标；仅权重，不挂 forward hook)
 - **MLP Update** — MoE 专家 MLP 的参数增量 `ΔW_m`，按 (层 × 专家 × gate/up/down) 分开测再按层汇总 (每层 36 指标；仅权重)
 
-以及一个挂在**优化器**而不是模型上的模块，**始终装上**（无需点名，调用方零改动；上报频率同样受 `monitor_interval` 门控）：
-- **[Optimizer Update](./docs/optim_update.md)** — `optim/update_rms`、`optim/param_rms`、`optim/update_param_ratio`，与 grad norm 并排看
+以及两个挂在**优化器**而不是模型上的模块（上报频率同样受 `monitor_interval` 门控）：
+- **[Optimizer Update](./docs/optim_update.md)** — `optim/update_rms`、`optim/param_rms`、`optim/update_param_ratio`，与 grad norm 并排看（**始终装上**，无需点名，调用方零改动）
+- **Weight Orthogonality** — `orth/global_offdiag_rms`、`orth/global_diag_err`、`orth/global_fro_err`、`orth/max_abs_offdiag`，测被正交化优化器（`dist_muon` / `dist_skewon`）管理的每个权重矩阵 `G = XᵀX − I` 的偏离程度（**opt-in**，点名 `weight_orth`）。Skewon 的 retraction 下应≈0，Muon 下反映权重偏离正交的程度。仅支持 TP=1（整块矩阵算 `XᵀX`）。
 
 ---
 
@@ -880,3 +881,7 @@ NeMo Trainer 对应字段为 `internal_medicine_hook_timing`。开启后 trainer
 | **Optim** | `update_rms` | `sqrt(mean((θ_new−θ_old)²))` | 已全局归约 | 本 step 参数更新幅度 (始终装上, 受 monitor_interval 门控) |
 | **Optim** | `param_rms` | `sqrt(mean(θ_new²))` | 已全局归约 | 更新后参数尺度 (始终装上, 受 monitor_interval 门控) |
 | **Optim** | `update_param_ratio` | `update_rms / param_rms` | 已全局归约 | trust ratio, ~1e-3 健康 (始终装上, 受 monitor_interval 门控) |
+| **Orth** | `global_offdiag_rms` | `‖offdiag(XᵀX−I)‖_F / √(p(p−1))` | 已全局归约 | 列正交性偏离 (opt-in `weight_orth`, 仅 TP=1) |
+| **Orth** | `global_diag_err` | `‖diag(XᵀX−I)‖ / √p` | 已全局归约 | 列范数偏离 1 (opt-in `weight_orth`) |
+| **Orth** | `global_fro_err` | `‖XᵀX−I‖_F / √p` 聚合 | 已全局归约 | 整体正交性误差 (opt-in `weight_orth`) |
+| **Orth** | `max_abs_offdiag` | `max_{i≠j} |（XᵀX）_ij|` | 已全局归约 | 全局最大非对角元 (opt-in `weight_orth`) |

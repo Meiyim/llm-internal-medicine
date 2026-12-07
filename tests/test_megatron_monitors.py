@@ -1165,6 +1165,81 @@ class MegatronOptimUpdateMonitorTest(unittest.TestCase):
         _, got = self._run_step(torch.randn(64, 32) * 0.02, torch.randn(64, 32) * 1e-4)
         self.assertFalse(any("/" in k.removeprefix("optim/") for k in got))
 
+    def _run_step_radial_cos(self, theta_old, delta, **kwargs):
+        opt = _FakeDistOpt(theta_old)
+        monitor = OptimUpdateMonitor(radial_cos=True, **kwargs)
+        self.assertTrue(monitor.attach_optimizer(opt))
+        opt.apply_update(delta)
+        opt._copy_main_params_to_model_params()
+        try:
+            return opt, monitor.step()
+        finally:
+            monitor.remove_hooks()
+
+    def test_radial_cos_reads_the_applied_delta(self):
+        """+1 for a purely outward step, 0 for a tangential one, -1 for a shrink.
+
+        The metric is defined on the applied delta ``theta_new - theta_old``, so it must
+        sign-follow the radius: ``d ln||W|| = cos * ||U|| / ||W||``. Nothing about the
+        optimizer is involved beyond that delta, which is what makes it readable for
+        Adam / Muon / MuonGS / hyperball alike.
+        """
+        torch.manual_seed(31)
+        theta = torch.randn(20_000) * 0.02
+        _, got = self._run_step_radial_cos(theta, 0.01 * theta)
+        self.assertAlmostEqual(got["optim/radial_cos"], 1.0, places=2)
+
+        _, got = self._run_step_radial_cos(theta, -0.01 * theta)
+        self.assertAlmostEqual(got["optim/radial_cos"], -1.0, places=2)
+
+        ortho = torch.randn(20_000) * 0.02
+        ortho -= ortho.dot(theta) / theta.dot(theta) * theta
+        _, got = self._run_step_radial_cos(theta, 1e-2 * ortho)
+        self.assertAlmostEqual(got["optim/radial_cos"], 0.0, places=2)
+
+    def test_radial_cos_off_by_default(self):
+        _, got = self._run_step(torch.randn(4096) * 0.02, torch.randn(4096) * 1e-4)
+        self.assertNotIn("optim/radial_cos", got)
+
+    def test_radial_cos_of_a_zero_update_is_zero_not_inf(self):
+        """lr=0 的 warmup 首步 / loss-scale skip 步：净更新为 0，方向没有定义。
+
+        Debiased ``||U||**2`` collapses to ~0, the denominator hits its floor and the ratio
+        used to explode to ~1e23 (observed at step 0 of the lambda run). It must read 0.
+        """
+        torch.manual_seed(32)
+        theta = torch.randn(20_000) * 0.02
+        _, got = self._run_step_radial_cos(theta, torch.zeros_like(theta))
+        self.assertEqual(got["optim/radial_cos"], 0.0)
+
+    def test_radial_cos_per_param(self):
+        """With ``per_param`` each matrix gets its own read, and the pooled value is their
+        unweighted mean (one vote per matrix, not per element)."""
+        names = ["w.outward", "w.tangential"]
+        theta = torch.randn(64, 32) * 0.02
+        ortho = torch.randn(64, 32) * 0.02
+        ortho -= (ortho * theta).sum() / theta.pow(2).sum() * theta
+        deltas = [0.01 * theta, 1e-2 * ortho]
+
+        opt = _FakeDistOpt(theta)
+        twin = opt.main_param.detach().clone()
+        opt.shard_fp32_from_float16_groups[0].append(twin)
+        opt.shard_float16_groups[0].append(twin.to(torch.bfloat16))
+        models = opt.shard_float16_groups[0]
+        model_obj = SimpleNamespace(named_parameters=lambda: list(zip(names, models, strict=True)))
+        monitor = OptimUpdateMonitor(radial_cos=True, per_param=True, model=model_obj)
+        self.assertTrue(monitor.attach_optimizer(opt))
+        try:
+            for main, d in zip(opt.shard_fp32_from_float16_groups[0], deltas, strict=True):
+                main.add_(d)
+            opt._copy_main_params_to_model_params()
+            got = monitor.step()
+        finally:
+            monitor.remove_hooks()
+        self.assertAlmostEqual(got["optim/radial_cos/w.outward"], 1.0, places=2)
+        self.assertAlmostEqual(got["optim/radial_cos/w.tangential"], 0.0, places=2)
+        self.assertAlmostEqual(got["optim/radial_cos"], 0.5, places=2)
+
     def test_debias_keeps_small_updates_accurate(self):
         """A bf16 theta_old rounds, which inflates the raw difference once the update is
         near the bf16 resolution — 11x at lr 3e-6. Debiasing must hold ~1.0x across the

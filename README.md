@@ -17,7 +17,7 @@
 - **Grad Health** — 反向激活梯度 `dL/d(activation)` 的逐层 L2 健康监控 (每位置 12 指标；paddlefleet + megatron 双后端；`nonfinite_fraction` 与 `rms_depth_ratio` 仅 megatron)
 
 以及一个挂在**优化器**而不是模型上的模块，**始终装上**（无需点名，调用方零改动；上报频率同样受 `monitor_interval` 门控）：
-- **[Optimizer Update](./docs/optim_update.md)** — `optim/update_rms`、`optim/param_rms`、`optim/update_param_ratio`，与 grad norm 并排看；`per_param=True` 时同样三件套按参数逐个出（`optim/param_rms/<name>`，与优化器无关，覆盖 Muon 侧矩阵与 Adam 侧 embedding/LN/bias）
+- **[Optimizer Update](./docs/optim_update.md)** — `optim/update_rms`、`optim/param_rms`、`optim/update_param_ratio`，与 grad norm 并排看；`per_param=True` 时同样三件套按参数逐个出（`optim/param_rms/<name>`，与优化器无关，覆盖 Muon 侧矩阵与 Adam 侧 embedding/LN/bias）；`radial_cos=True` 时再加 `optim/radial_cos`，即净更新与 `θ_old` 的径向对齐（正=半径外推，负=收缩，固定半径的臂按构造 ~0），同样与优化器无关
 
 ---
 
@@ -1342,6 +1342,7 @@ setup_monitors(model, monitors=[...], exclude_families=exclusions_for(debug_mode
 | **Optim** | `update_rms` | `sqrt(mean((θ_new−θ_old)²))` | 已全局归约 | 本 step 参数更新幅度 (始终装上, 受 monitor_interval 门控) |
 | **Optim** | `param_rms` | `sqrt(mean(θ_new²))` | 已全局归约 | 更新后参数尺度 (始终装上, 受 monitor_interval 门控) |
 | **Optim** | `update_param_ratio` | `update_rms / param_rms` | 已全局归约 | trust ratio, ~1e-3 健康 (始终装上, 受 monitor_interval 门控) |
+| **Optim** | `radial_cos` | `cos(θ_new−θ_old, θ_old)` | 已全局归约 | 净更新的径向对齐: >0 半径外推, <0 收缩; 固定半径的臂按构造 ~0 (opt-in `radial_cos=true`) |
 | **Grad** | `{pos}_norm` | `‖dL/d(activation)‖₂` | mean | 反向梯度量级; `pos`=layer_out/attn_out/ffn_or_moe_out |
 | **Grad** | `{pos}_rms` | `‖g‖₂/√N` | mean | 跨层可比的梯度量级 (等分片下为全局真值) |
 | **Grad** | `{pos}_abs_max` | `max\|g\|` | max | 梯度尖峰; bf16 梯度下分辨力受限 |

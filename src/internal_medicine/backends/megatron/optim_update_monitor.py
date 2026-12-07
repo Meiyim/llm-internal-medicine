@@ -15,12 +15,24 @@ optimizer's ``_retract_pending`` and pooled like update_rms:
     optim/retract_param_ratio   retract_rms / param_rms
     optim/retract_update_ratio  retract_rms / update_rms  (fraction of net motion that is snap-back)
 
-With ``radial_cos=True`` (opt-in, SkewonR only) one more is logged — the mean over managed
-matrices of ``cos(M, W)``, the momentum's alignment with the weight's radial axis. It is the
-sign the SkewonR radial rule signs, so it is the direct read on whether the free radius is
-being pushed out or in:
+With ``radial_cos=True`` (opt-in, default off) one more is logged — the mean over managed
+matrices of ``cos(U, W_old)``, where ``U = theta_new - theta_old`` is the net update the
+optimizer actually applied this step (weight decay, orthogonalization, hyperball
+renormalization and all):
 
-    optim/radial_cos           mean cos(momentum, W)  in [-1, 1]
+    optim/radial_cos           mean cos(applied update, W_old)  in [-1, 1]
+
+Positive means the step pushes the radius out (``d ln||W|| = cos * ||U|| / ||W|| > 0``),
+negative pulls it in. It reads the same pre/post param pair the RMS metrics use, so it asks
+nothing of the optimizer and works for Adam, Muon, MuonGS, hyperball and free-float alike.
+Under a pinned radius the net update is tangent by construction, so ``~0`` is the expected
+reading for a pinned run and a nonzero value is the free drift.
+
+Resolution floor: the model param is bf16, so ``U`` carries a rounding component of relative
+size ~2^-9. The numerator removes the systematic part (``ss_q``, same debias as
+``update_rms``); what is left is ~``2^-9 / (sqrt(N) * |u|_elementwise)`` per matrix — a few
+1e-3 while the step is still well above the bf16 grid. Once the relative step drops near
+2^-9 (very late in a cosine decay) the metric is rounding noise around 0.
 
 With ``per_param=True`` (opt-in, default off) the same three ratios (and, with
 ``retraction``, the retraction triplet) are also logged per parameter —
@@ -32,9 +44,9 @@ matters because the pooled values are element-weighted and a handful of norm vec
 (RMS ~1-2) outweigh billions of matrix elements (RMS ~0.02), so the pooled curve says
 little about any individual tensor. Names are resolved from the model param in the
 monitor's triple, and a one-time world all_gather fixes a global name order so one
-packed SUM reduces every param at once. The per-param ``retraction`` / ``radial_cos``
-channels stay Skewon/MuonH-only by nature — they drain the inner optimizer's own
-pending lists, which no other optimizer produces.
+packed SUM reduces every param at once. The per-param ``retraction`` channel stays
+Skewon/MuonH-only by nature — it drains the inner optimizer's own pending list, which no
+other optimizer produces.
 
 No copy of the parameters is kept. ``MixedPrecisionOptimizer.step_with_ready_grads``
 runs ``self.optimizer.step()`` and then ``self._copy_main_params_to_model_params()``;
@@ -62,6 +74,10 @@ logger = logging.getLogger(__name__)
 METRIC_PREFIX = "optim"
 
 _CHUNK = 1 << 20
+
+# ‖U‖²/‖U_raw‖² 的下限（相对范数 1e-7）。低于它，去偏后的更新能量已经在 bf16 舍入噪声里，
+# 径向对齐没有定义 —— 见 ``_radial_cos``。
+_RADIAL_COS_MIN_REL_ENERGY = 1e-14
 
 
 def _param_is_not_shared(param) -> bool:
@@ -101,18 +117,64 @@ def _pair_sums(main: torch.Tensor, model: torch.Tensor) -> tuple[torch.Tensor, t
     Walked in ``_CHUNK`` slices so the elementwise temporary stays a few MB regardless of
     parameter size, instead of allocating a full fp32 copy of the shard.
     """
+    return _pair_sums_impl(main, model, want_cross=False)
+
+
+def _pair_sums_cross(
+    main: torch.Tensor, model: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, torch.Tensor, torch.Tensor]:
+    """``_pair_sums`` plus ``(sum(main*model), sum(model**2))`` for the radial-alignment metric.
+
+    Those two make ``<W_old, U>`` computable without keeping a copy of ``theta_old``:
+    ``<b, a-b> = <a,b> - ||b||^2``. Both terms are O(``||W||^2``) while their difference is
+    O(``lr ||W||^2``), so the cancellation costs ~1e-4 relative in fp32 accumulation — still
+    two orders below the bf16 rounding term the debias removes.
+    """
+    return _pair_sums_impl(main, model, want_cross=True)
+
+
+def _pair_sums_impl(main, model, want_cross):
     flat_main = main.reshape(-1)
     flat_model = model.reshape(-1)
     n = flat_main.numel()
     ss_u = torch.zeros((), dtype=torch.float32, device=flat_main.device)
     ss_q = torch.zeros((), dtype=torch.float32, device=flat_main.device)
+    cs = torch.zeros((), dtype=torch.float32, device=flat_main.device) if want_cross else None
+    ss_b = torch.zeros((), dtype=torch.float32, device=flat_main.device) if want_cross else None
     for start in range(0, n, _CHUNK):
         a = flat_main[start : start + _CHUNK]
         b = flat_model[start : start + _CHUNK]
         ss_u += torch.linalg.vector_norm(a - b, dtype=torch.float32).square()
         ss_q += torch.linalg.vector_norm(a - a.to(model.dtype).to(a.dtype), dtype=torch.float32).square()
+        if want_cross:
+            bf = b.to(torch.float32)
+            cs += torch.dot(a, bf)
+            ss_b += torch.linalg.vector_norm(bf, dtype=torch.float32).square()
     ss_p = torch.linalg.vector_norm(flat_main, dtype=torch.float32).square()
+    if want_cross:
+        return ss_u, ss_p, ss_q, n, cs, ss_b
     return ss_u, ss_p, ss_q, n
+
+
+def _radial_cos(ss_u, ss_q, cs, ss_b, debias: bool) -> torch.Tensor:
+    """``<W_old, U> / (||W_old|| ||U||) = cos(U, W_old)`` as a 0-dim GPU tensor.
+
+    ``W_old`` is the bf16 model param ``b`` and ``U = a - b``, so the numerator is
+    ``cs - ss_b``. Rounding ``b`` injects ``ss_q`` of noise energy into ``U``; it cancels
+    from the numerator on average and must be added back, exactly like the ``update_rms``
+    debias. The denominator uses the same debiased ``||U||`` so numerator and denominator
+    describe the same vector. No sign flip: this is the applied delta, so positive is
+    radius growth.
+    """
+    num = cs - ss_b
+    if debias:
+        num = num + ss_q
+    uu = ss_u - ss_q if debias else ss_u
+    den = ss_b.clamp(min=0.0).sqrt() * uu.clamp(min=0.0).sqrt()
+    # 去偏后的 ‖U‖² 落到 bf16 舍入能量以下（skip 步、lr=0 的 warmup 首步、或 U 本身就是纯
+    # 舍入）时方向没有定义，分母会退到地板把噪声放大成 1e23。这类步报 0。
+    defined = uu > ss_u * _RADIAL_COS_MIN_REL_ENERGY
+    return torch.where(defined, num / den.clamp_min(1e-30), torch.zeros_like(num))
 
 
 class OptimUpdateMonitor:
@@ -148,8 +210,8 @@ class OptimUpdateMonitor:
         # skewon inner optimizer's ``_retract_pending``; (sum_sq, numel) per shard.
         self._pending_dense_retract: list[tuple[torch.Tensor, int]] = []
         self._pending_expert_retract: list[tuple[torch.Tensor, int]] = []
-        # Optional cos(momentum, W) samples (opt-in via ``radial_cos``), drained from a
-        # skewonR inner optimizer's ``_radial_cos_pending``; (cos 0-dim, count) per shard.
+        # Optional cos(applied update, W_old) samples (opt-in via ``radial_cos``), computed
+        # from the same pre/post pair as the RMS sums; (cos 0-dim, count) per shard.
         self._pending_dense_cos: list[tuple[torch.Tensor, float]] = []
         self._pending_expert_cos: list[tuple[torch.Tensor, float]] = []
         # Per-param buckets (opt-in via ``per_param``), every named param the optimizer owns.
@@ -301,6 +363,7 @@ class OptimUpdateMonitor:
             )
         tp_group = getattr(opt, "tp_group", None)
         capture_pp = self.per_param
+        want_cos = self.radial_cos
         if capture_pp:
             self._ensure_name_map()
         for main, model_shard, model_param in triples:
@@ -318,20 +381,33 @@ class OptimUpdateMonitor:
             # One extra sum-of-squares per otherwise-skipped param (on l12: the 205M-element
             # embedding plus ~67 norm vectors). Measured against the monitor interval this is
             # noise; no D2H and no collective is added here -- the world SUM stays at flush.
-            sums = _pair_sums(main.detach(), model_shard.detach())
+            sums = (
+                _pair_sums_cross(main.detach(), model_shard.detach())
+                if want_cos
+                else _pair_sums(main.detach(), model_shard.detach())
+            )
             if keep_pooled:
                 if getattr(owner, "allreduce", True):
-                    self._pending_dense.append(sums)
+                    self._pending_dense.append(sums[:4])
                 else:
-                    self._pending_expert.append(sums)
+                    self._pending_expert.append(sums[:4])
+            if want_cos:
+                c = _radial_cos(sums[0], sums[2], sums[4], sums[5], self.debias_low_precision)
+                if keep_pooled:
+                    if getattr(owner, "allreduce", True):
+                        self._pending_dense_cos.append((c, 1.0))
+                    else:
+                        self._pending_expert_cos.append((c, 1.0))
             if capture_pp:
                 name = self._model_param_name_by_id.get(id(owner))
                 if name is None:
                     self._pp_unnamed += 1
                 else:
                     self._main_id_to_name[id(main)] = name
-                    ss_u, ss_p, ss_q, n = sums
+                    ss_u, ss_p, ss_q, n = sums[:4]
                     self._pending_per_param.append((name, ss_u, ss_p, ss_q, n))
+                    if want_cos:
+                        self._pending_per_param_cos.append((name, c, 1.0))
         if capture_pp and self._pp_unnamed and not self._warned_pp_unnamed:
             self._warned_pp_unnamed = True
             logger.warning(
@@ -342,29 +418,6 @@ class OptimUpdateMonitor:
 
         if self.retraction:
             self._drain_retraction(opt)
-        if self.radial_cos:
-            self._drain_radial_cos(opt)
-
-    def _drain_radial_cos(self, opt) -> None:
-        """Pull a skewonR inner optimizer's per-block cos(momentum, W) samples into the cos
-        buckets. Each entry is ``(cos 0-dim, count, is_expert[, id(main)])``; bucketed like
-        the update sums so it reduces over the same groups in ``step``. Tensors are carried
-        as-is (no D2H here); the division by count happens after the reduce."""
-        inner = getattr(opt, "optimizer", None)
-        pending = getattr(inner, "_radial_cos_pending", None)
-        if not pending:
-            return
-        for entry in pending:
-            c, n, is_expert = entry[0], entry[1], entry[2]
-            if is_expert:
-                self._pending_expert_cos.append((c, n))
-            else:
-                self._pending_dense_cos.append((c, n))
-            if self.per_param and len(entry) > 3:
-                name = self._main_id_to_name.get(entry[3])
-                if name is not None:
-                    self._pending_per_param_cos.append((name, c, n))
-        inner._radial_cos_pending = []
 
     def _drain_retraction(self, opt) -> None:
         """Pull a skewon inner optimizer's per-step retraction sums into the retract
@@ -494,7 +547,7 @@ class OptimUpdateMonitor:
         return acc
 
     def _pool_cos(self, pending, shard_group, model_group, device) -> torch.Tensor:
-        """Reduce one cos bucket's ``(sum_cos, count)`` globally, mirroring ``_pool``.
+        """Reduce one ``(sum_value, count)`` bucket globally, mirroring ``_pool``.
         Always issues both collectives so every rank makes the same number of calls."""
         acc = torch.zeros(2, dtype=torch.float64, device=device)
         for c, n in pending:
@@ -545,8 +598,10 @@ class OptimUpdateMonitor:
         ``optim/{update,param}_rms/<name>``, their ratio, and (with retraction) the
         per-matrix retraction triplet, plus (with radial_cos) ``optim/radial_cos/<name>``.
         One packed ``[N,4]`` SUM covers update/param; a second ``[N,2]`` SUM covers the
-        retraction correction; a third covers the cos samples. Owner-unique for dense,
-        expert-pooled for expert — SUM is exactly the per-matrix aggregate either way.
+        retraction correction; a third covers the radial-cos samples. Owner-unique for
+        dense, expert-pooled for expert — the squared sums are exact either way, while the
+        cos slot averages (one vote per matrix, so an expert-pooled name reports the mean
+        of its experts' cosines).
         """
         device = self._collective_device()
         self._build_pp_name_index(per_param, per_param_retract, per_param_cos)
@@ -752,10 +807,12 @@ def setup_optim_update_monitor(
     ``_retract_pending`` and pooled like ``update_rms``. Absent on Muon/Adam (no retraction).
 
     ``radial_cos`` (opt-in, default off) additionally logs ``optim/radial_cos`` — the mean
-    over managed matrices of cos(momentum, W), drained from a SkewonR inner optimizer's
-    ``_radial_cos_pending``. It is the sign SkewonR's radial rule signs, so it reads directly
-    on whether the free weight radius is being pushed out (+) or in (−). Absent on
-    Muon/MuonH/Adam (nothing publishes it).
+    over managed matrices of ``cos(U, W_old)``, the alignment between the *applied* update
+    and the weight's radial axis. Positive means the step pushes the radius out
+    (``ln||W||`` grows), negative pulls it in. Optimizer-agnostic: it is read from the same
+    pre/post param pair as ``update_rms``, so Adam, Muon, MuonGS, hyperball and free-float
+    all produce it; a pinned radius reads ~0 by construction. With ``per_param`` it is also
+    broken out per matrix as ``optim/radial_cos/<name>``.
 
     ``per_param`` (opt-in, default off) additionally logs the per-param breakdown
     ``optim/update_rms/<name>``, ``param_rms/<name>``, ``update_param_ratio/<name>`` (and,
